@@ -1,11 +1,14 @@
 """Creates Number entities for the BenQ Projector Home Assistant integration."""
 
+import asyncio
 import logging
+import math
 
 from benqprojector import BenQProjector
 from homeassistant.components.number import NumberEntity, NumberEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -144,6 +147,10 @@ class BenQProjectorNumber(CoordinatorEntity, NumberEntity):
         self._attr_unique_id = f"{config_entry_id}-{entity_description.key}"
 
         self.entity_description = entity_description
+        # Two settings at once would both step from the same value
+        self._set_lock = asyncio.Lock()
+        # The poll only reports values that changed, so a failed setting shows this one
+        self._polled_value: float | None = None
 
     async def async_added_to_hass(self) -> None:
         """Called when number is added to Home Assistant."""
@@ -153,7 +160,7 @@ class BenQProjectorNumber(CoordinatorEntity, NumberEntity):
             native_value := self.coordinator.data.get(self.entity_description.key)
         ):
             try:
-                self._attr_native_value = float(native_value)
+                self._attr_native_value = self._polled_value = float(native_value)
                 self._attr_available = True
                 self.async_write_ha_state()
             except ValueError as ex:
@@ -181,7 +188,7 @@ class BenQProjectorNumber(CoordinatorEntity, NumberEntity):
         """Handle updated data from the coordinator."""
         if self.entity_description.key in self.coordinator.data:
             try:
-                self._attr_native_value = float(
+                self._attr_native_value = self._polled_value = float(
                     self.coordinator.data.get(self.entity_description.key)
                 )
                 self._attr_available = True
@@ -205,35 +212,53 @@ class BenQProjectorNumber(CoordinatorEntity, NumberEntity):
 
         self.async_write_ha_state()
 
+    async def _async_read_value(self) -> float | None:
+        response = await self.coordinator.async_send_command(
+            self.entity_description.key
+        )
+        try:
+            value = float(response)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
     async def async_set_native_value(self, value: float) -> None:
-        if self.coordinator.power_status == BenQProjector.POWERSTATUS_ON:
-            if self._attr_native_value == value:
-                return
-
-            while self._attr_native_value < value:
-                if (
-                    await self.coordinator.async_send_command(
-                        self.entity_description.key, "+"
-                    )
-                    == "+"
-                ):
-                    self._attr_native_value += self._attr_native_step
-                else:
-                    break
-
-            while self._attr_native_value > value:
-                if (
-                    await self.coordinator.async_send_command(
-                        self.entity_description.key, "-"
-                    )
-                    == "-"
-                ):
-                    self._attr_native_value -= self._attr_native_step
-                else:
-                    break
-
-            self.async_write_ha_state()
-        else:
+        key = self.entity_description.key
+        if not math.isfinite(value):
+            raise ServiceValidationError(f"{value} isn't a value for {key}")
+        if self.coordinator.power_status != BenQProjector.POWERSTATUS_ON:
             self._attr_available = False
+            self.async_write_ha_state()
+            raise HomeAssistantError(f"The projector isn't on to set {key}")
 
-        self.async_write_ha_state()
+        async with self._set_lock:
+            # The value Home Assistant shows can be unknown or out of date
+            current = await self._async_read_value()
+            if current is None:
+                raise HomeAssistantError(f"The projector doesn't report its {key}")
+
+            steps = (value - current) / self._attr_native_step
+            if steps != int(steps):
+                raise ServiceValidationError(
+                    f"{value:g} isn't a whole number of steps away from {current:g}"
+                )
+            if steps == 0:
+                self._attr_native_value = current
+                self.async_write_ha_state()
+                return
+            action = "+" if steps > 0 else "-"
+            for _ in range(abs(int(steps))):
+                if await self.coordinator.async_send_command(key, action) != action:
+                    break
+
+            current = await self._async_read_value()
+            self._attr_native_value = self._polled_value if current is None else current
+            self.async_write_ha_state()
+            if current is None:
+                raise HomeAssistantError(
+                    f"Unable to read {key} back from the projector"
+                )
+            if current != value:
+                raise HomeAssistantError(
+                    f"The projector set {key} to {current:g} instead of {value:g}"
+                )
