@@ -200,13 +200,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     interval = entry.options.get(CONF_INTERVAL, CONF_DEFAULT_INTERVAL)
 
     if conf_type == CONF_TYPE_TELNET:
-        serial_port = f"socket://{entry.data[CONF_HOST]}:{entry.data[CONF_PORT]}"
-        baud_rate = 2400
+        projector = BenQProjectorTelnet(
+            entry.data[CONF_HOST], entry.data[CONF_PORT], model
+        )
     else:
-        serial_port = entry.data[CONF_SERIAL_PORT]
-        baud_rate = entry.data[CONF_BAUD_RATE]
-
-    projector = BenQProjectorSerial(serial_port, baud_rate, model)
+        projector = BenQProjectorSerial(
+            entry.data[CONF_SERIAL_PORT], entry.data[CONF_BAUD_RATE], model
+        )
 
     @callback
     def _async_migrate_entity_entry(
